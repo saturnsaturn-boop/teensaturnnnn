@@ -2,6 +2,7 @@
 import os
 import random
 import re
+import aiohttp
 import sqlite3
 import asyncio
 from datetime import datetime, timezone, timedelta
@@ -66,6 +67,15 @@ CREATE TABLE IF NOT EXISTS role_panel_items (
     label TEXT NOT NULL,
     emoji TEXT,
     PRIMARY KEY (message_id, role_id)
+)
+""")
+db.execute("""
+CREATE TABLE IF NOT EXISTS reaction_roles (
+    message_id INTEGER NOT NULL,
+    guild_id INTEGER NOT NULL,
+    emoji_id INTEGER NOT NULL,
+    role_id INTEGER NOT NULL,
+    PRIMARY KEY (message_id, emoji_id)
 )
 """)
 db.commit()
@@ -225,6 +235,65 @@ async def log_action(guild, message):
             await channel.send(message)
         except discord.HTTPException:
             pass
+
+
+# ---------------- REACTION ROLES ----------------
+
+REACTION_ROLE_OPTIONS = [
+    (1582330247557419028, 1542812320646959214, "Role 1"),
+    (1582330914661208145, 1541191912730398780, "Role 2"),
+    (1582338583530840175, 1407875196517351545, "Role 3"),
+    (1582338380782370877, 661488929303822337, "Role 4"),
+]
+
+
+async def update_reaction_role(payload: discord.RawReactionActionEvent, add: bool):
+    if payload.guild_id is None or payload.user_id == bot.user.id:
+        return
+
+    emoji_id = payload.emoji.id
+    if emoji_id is None:
+        return
+
+    row = db.execute(
+        "SELECT role_id FROM reaction_roles WHERE message_id=? AND emoji_id=? AND guild_id=?",
+        (payload.message_id, emoji_id, payload.guild_id)
+    ).fetchone()
+    if not row:
+        return
+
+    guild = bot.get_guild(payload.guild_id)
+    if guild is None:
+        return
+
+    role = guild.get_role(row[0])
+    if role is None or not role.is_assignable():
+        return
+
+    member = guild.get_member(payload.user_id)
+    if member is None:
+        try:
+            member = await guild.fetch_member(payload.user_id)
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            return
+
+    try:
+        if add and role not in member.roles:
+            await member.add_roles(role, reason="Reaction role")
+        elif not add and role in member.roles:
+            await member.remove_roles(role, reason="Reaction role removed")
+    except (discord.Forbidden, discord.HTTPException) as error:
+        print(f"Reaction role update failed for {member.id}: {error}")
+
+
+@bot.event
+async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
+    await update_reaction_role(payload, add=True)
+
+
+@bot.event
+async def on_raw_reaction_remove(payload: discord.RawReactionActionEvent):
+    await update_reaction_role(payload, add=False)
 
 
 # ---------------- STARTUP ----------------
@@ -442,6 +511,127 @@ async def unlock(interaction: discord.Interaction):
 
 
 # ---------------- ROLES ----------------
+
+@bot.tree.command(name="get_role", description="Post the four reaction roles in a chosen channel")
+@app_commands.checks.has_permissions(manage_roles=True)
+async def get_role(interaction: discord.Interaction, channel: discord.TextChannel):
+    if interaction.guild is None:
+        return await interaction.response.send_message(
+            "This command can only be used in a server.", ephemeral=True
+        )
+
+    await interaction.response.defer(ephemeral=True)
+    embed = discord.Embed(
+        title="Choose your roles",
+        description=(
+            "React below to receive the matching role. Remove your reaction "
+            "to remove that role.\n\n"
+            "1️⃣ — Role 1\n2️⃣ — Role 2\n3️⃣ — Role 3\n4️⃣ — Role 4"
+        ),
+        color=discord.Color.from_rgb(150, 120, 190)
+    )
+    embed.set_footer(text="React again any time to update your roles.")
+
+    try:
+        message = await channel.send(embed=embed)
+        for index, (role_id, emoji_id, label) in enumerate(REACTION_ROLE_OPTIONS, start=1):
+            role = interaction.guild.get_role(role_id)
+            if role is None:
+                await message.delete()
+                return await interaction.followup.send(
+                    f"I couldn't find {label} (ID: {role_id}) in this server.",
+                    ephemeral=True
+                )
+            if not role.is_assignable():
+                await message.delete()
+                return await interaction.followup.send(
+                    f"I can't assign {role.mention}. Move the bot's role above it "
+                    "in Server Settings → Roles.", ephemeral=True
+                )
+
+            # Discord resolves the custom emoji by ID; the placeholder name is only
+            # used to form the emoji identifier sent to Discord.
+            emoji = discord.PartialEmoji(name=f"role{index}", id=emoji_id)
+            await message.add_reaction(emoji)
+            db.execute(
+                "INSERT OR REPLACE INTO reaction_roles (message_id, guild_id, emoji_id, role_id) "
+                "VALUES (?, ?, ?, ?)",
+                (message.id, interaction.guild.id, emoji_id, role_id)
+            )
+        db.commit()
+        await interaction.followup.send(
+            f"Reaction-role embed posted in {channel.mention}.", ephemeral=True
+        )
+    except discord.Forbidden:
+        await interaction.followup.send(
+            "I need View Channel, Send Messages, Embed Links, Add Reactions, "
+            "Manage Roles, and permission to manage the four roles.", ephemeral=True
+        )
+    except discord.HTTPException as error:
+        print("Could not create reaction-role embed:", repr(error))
+        await interaction.followup.send(
+            "Discord couldn't create the reaction-role embed. Check that all four "
+            "custom emojis are available to the bot and try again.", ephemeral=True
+        )
+
+
+@bot.tree.command(name="steal_emoji", description="Copy a custom emoji into this server")
+@app_commands.checks.has_permissions(manage_emojis_and_stickers=True)
+async def steal_emoji(
+    interaction: discord.Interaction,
+    emoji: str,
+    name: str | None = None
+):
+    if interaction.guild is None:
+        return await interaction.response.send_message(
+            "This command can only be used in a server.", ephemeral=True
+        )
+
+    source = discord.PartialEmoji.from_str(emoji.strip())
+    if source.id is None:
+        return await interaction.response.send_message(
+            "Paste a custom emoji such as `<:name:123456789>` or `<a:name:123456789>`. "
+            "Unicode emojis can't be imported as custom server emojis.",
+            ephemeral=True
+        )
+
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    emoji_name = (name or source.name or "imported_emoji").lower()
+    emoji_name = re.sub(r"[^a-z0-9_]", "_", emoji_name)[:32].strip("_") or "imported_emoji"
+
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(str(source.url)) as response:
+                if response.status != 200:
+                    return await interaction.followup.send(
+                        f"I couldn't download that emoji (HTTP {response.status}). "
+                        "Make sure the emoji is still available.", ephemeral=True
+                    )
+                image_bytes = await response.read()
+
+        created = await interaction.guild.create_custom_emoji(
+            name=emoji_name, image=image_bytes, reason=f"Emoji imported by {interaction.user}"
+        )
+        await interaction.followup.send(
+            f"Successfully added {created} to this server!\nName: `{created.name}`\nID: `{created.id}`",
+            ephemeral=True
+        )
+    except discord.Forbidden:
+        await interaction.followup.send(
+            "I need the **Manage Expressions** permission to add emojis to this server.",
+            ephemeral=True
+        )
+    except discord.HTTPException as error:
+        print("Emoji import failed:", repr(error))
+        await interaction.followup.send(
+            "Discord rejected that emoji. It may be too large, unavailable, or "
+            "your server may have reached its emoji limit.", ephemeral=True
+        )
+    except aiohttp.ClientError as error:
+        print("Emoji download failed:", repr(error))
+        await interaction.followup.send(
+            "I couldn't download that emoji from Discord's CDN.", ephemeral=True
+        )
 
 @bot.tree.command(name="addrole", description="Give a member a role")
 @app_commands.checks.has_permissions(manage_roles=True)
@@ -848,7 +1038,7 @@ async def help_command(interaction: discord.Interaction):
     )
     embed.add_field(
         name="🎭 Roles",
-        value="`/addrole` `/removerole` `/createrole` `/deleterole` `/autorole_set` `/autorole_remove` `/autorole` `/role_update` `/role_info` `/role_members`",
+        value="`/get_role` `/steal_emoji` `/addrole` `/removerole` `/createrole` `/deleterole` `/autorole_set` `/autorole_remove` `/autorole` `/role_update` `/role_info` `/role_members`",
         inline=False
     )
     embed.add_field(
