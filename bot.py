@@ -1,6 +1,7 @@
 
 import os
 import random
+import re
 import sqlite3
 import asyncio
 from datetime import datetime, timezone, timedelta
@@ -49,6 +50,24 @@ CREATE TABLE IF NOT EXISTS settings (
     PRIMARY KEY (guild_id, name)
 )
 """)
+db.execute("""
+CREATE TABLE IF NOT EXISTS role_panels (
+    message_id INTEGER PRIMARY KEY,
+    guild_id INTEGER NOT NULL,
+    channel_id INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL
+)
+""")
+db.execute("""
+CREATE TABLE IF NOT EXISTS role_panel_items (
+    message_id INTEGER NOT NULL,
+    role_id INTEGER NOT NULL,
+    label TEXT NOT NULL,
+    emoji TEXT,
+    PRIMARY KEY (message_id, role_id)
+)
+""")
 db.commit()
 
 
@@ -66,6 +85,115 @@ def set_setting(guild_id, name, value):
         (guild_id, name, str(value))
     )
     db.commit()
+
+
+def get_role_panel_items(message_id):
+    return db.execute(
+        "SELECT role_id, label, emoji FROM role_panel_items "
+        "WHERE message_id=? ORDER BY rowid",
+        (message_id,)
+    ).fetchall()
+
+
+def build_role_panel_embed(title, description, items):
+    embed = discord.Embed(
+        title=title,
+        description=description or "Press a button below to get or remove a role.",
+        color=discord.Color.from_rgb(150, 120, 190)
+    )
+    if items:
+        lines = []
+        for role_id, label, emoji in items:
+            prefix = f"{emoji} " if emoji else ""
+            lines.append(f"{prefix}**{label}** — <@&{role_id}>")
+        embed.add_field(name="Available roles", value="\\n".join(lines), inline=False)
+    embed.set_footer(text="Press a role button to toggle that role.")
+    return embed
+
+
+class RoleToggleButton(discord.ui.Button):
+    def __init__(self, panel_id, role_id, label, emoji=None):
+        super().__init__(
+            label=label[:80],
+            emoji=emoji or None,
+            style=discord.ButtonStyle.secondary,
+            custom_id=f"rolepanel:{panel_id}:{role_id}"
+        )
+        self.panel_id = panel_id
+        self.role_id = role_id
+
+    async def callback(self, interaction: discord.Interaction):
+        if not interaction.guild or not isinstance(interaction.user, discord.Member):
+            return await interaction.response.send_message(
+                "This role panel can only be used inside its server.", ephemeral=True
+            )
+
+        role = interaction.guild.get_role(self.role_id)
+        if role is None:
+            return await interaction.response.send_message(
+                "That role no longer exists. Ask a moderator to update this panel.",
+                ephemeral=True
+            )
+
+        bot_member = interaction.guild.me
+        if not bot_member or not role.is_assignable():
+            return await interaction.response.send_message(
+                "I cannot manage that role. Move my bot role above it in Server Settings → Roles.",
+                ephemeral=True
+            )
+
+        try:
+            if role in interaction.user.roles:
+                await interaction.user.remove_roles(role, reason="Self-service role panel")
+                message = f"Removed {role.mention}."
+            else:
+                await interaction.user.add_roles(role, reason="Self-service role panel")
+                message = f"Added {role.mention}."
+            await interaction.response.send_message(message, ephemeral=True)
+        except discord.Forbidden:
+            await interaction.response.send_message(
+                "I do not have permission to manage that role.", ephemeral=True
+            )
+        except discord.HTTPException:
+            await interaction.response.send_message(
+                "Discord could not update your role. Please try again.", ephemeral=True
+            )
+
+
+class RolePanelView(discord.ui.View):
+    def __init__(self, panel_id, items):
+        super().__init__(timeout=None)
+        for role_id, label, emoji in items[:25]:
+            self.add_item(RoleToggleButton(panel_id, role_id, label, emoji))
+
+
+def make_role_panel_view(message_id):
+    return RolePanelView(message_id, get_role_panel_items(message_id))
+
+
+async def refresh_role_panel(bot, message_id):
+    panel = db.execute(
+        "SELECT channel_id, title, description FROM role_panels WHERE message_id=?",
+        (message_id,)
+    ).fetchone()
+    if not panel:
+        return False
+    channel = bot.get_channel(panel[0])
+    if channel is None:
+        try:
+            channel = await bot.fetch_channel(panel[0])
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            return False
+    try:
+        message = await channel.fetch_message(message_id)
+        items = get_role_panel_items(message_id)
+        await message.edit(
+            embed=build_role_panel_embed(panel[1], panel[2], items),
+            view=RolePanelView(message_id, items)
+        )
+        return True
+    except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+        return False
 
 
 def get_balance(guild_id, user_id):
@@ -101,8 +229,17 @@ async def log_action(guild, message):
 
 # ---------------- STARTUP ----------------
 
+_role_views_registered = False
+
+
 @bot.event
 async def on_ready():
+    global _role_views_registered
+    if not _role_views_registered:
+        for (message_id,) in db.execute("SELECT message_id FROM role_panels").fetchall():
+            bot.add_view(make_role_panel_view(message_id), message_id=message_id)
+        _role_views_registered = True
+
     try:
         synced = await bot.tree.sync()
         print(f"Synced {len(synced)} slash commands.")
@@ -114,6 +251,15 @@ async def on_ready():
 
 @bot.event
 async def on_member_join(member):
+    auto_role_id = get_setting(member.guild.id, "autorole")
+    if auto_role_id:
+        role = member.guild.get_role(int(auto_role_id))
+        if role and role.is_assignable():
+            try:
+                await member.add_roles(role, reason="Configured automatic join role")
+            except discord.HTTPException:
+                pass
+
     channel_id = get_setting(member.guild.id, "welcome")
     if channel_id:
         channel = member.guild.get_channel(int(channel_id))
@@ -332,6 +478,242 @@ async def deleterole(interaction: discord.Interaction, role: discord.Role):
     await interaction.response.send_message(f"🗑️ Deleted **{name}**.")
 
 
+@bot.tree.command(name="autorole_set", description="Set the role automatically given to new members")
+@app_commands.checks.has_permissions(manage_roles=True)
+async def autorole_set(interaction: discord.Interaction, role: discord.Role):
+    if not role.is_assignable():
+        return await interaction.response.send_message(
+            "I cannot assign that role. Put my bot role above it.", ephemeral=True
+        )
+    set_setting(interaction.guild.id, "autorole", role.id)
+    await interaction.response.send_message(
+        f"New members will automatically receive {role.mention}."
+    )
+
+
+@bot.tree.command(name="autorole_remove", description="Disable the automatic join role")
+@app_commands.checks.has_permissions(manage_roles=True)
+async def autorole_remove(interaction: discord.Interaction):
+    db.execute(
+        "DELETE FROM settings WHERE guild_id=? AND name='autorole'",
+        (interaction.guild.id,)
+    )
+    db.commit()
+    await interaction.response.send_message("Automatic join role disabled.")
+
+
+@bot.tree.command(name="autorole", description="Show the current automatic join role")
+async def autorole(interaction: discord.Interaction):
+    role_id = get_setting(interaction.guild.id, "autorole")
+    role = interaction.guild.get_role(int(role_id)) if role_id else None
+    await interaction.response.send_message(
+        f"Automatic join role: {role.mention if role else 'Not configured'}",
+        ephemeral=True
+    )
+
+
+@bot.tree.command(name="role_update", description="Update a role's name, colour and display settings")
+@app_commands.checks.has_permissions(manage_roles=True)
+async def role_update(
+    interaction: discord.Interaction,
+    role: discord.Role,
+    name: str = None,
+    color: str = None,
+    hoist: bool = None,
+    mentionable: bool = None
+):
+    if not role.is_assignable():
+        return await interaction.response.send_message(
+            "I cannot edit that role. Check the bot's role hierarchy.", ephemeral=True
+        )
+    if name is None and color is None and hoist is None and mentionable is None:
+        return await interaction.response.send_message(
+            "Provide at least one setting to update.", ephemeral=True
+        )
+
+    kwargs = {}
+    if name is not None:
+        kwargs["name"] = name[:100]
+    if color is not None:
+        try:
+            clean = color.strip().replace("#", "")
+            if len(clean) not in (3, 6):
+                raise ValueError
+            kwargs["colour"] = discord.Colour(int(clean, 16))
+        except ValueError:
+            return await interaction.response.send_message(
+                "Colour must be a hex value such as `#B7825F`.", ephemeral=True
+            )
+    if hoist is not None:
+        kwargs["hoist"] = hoist
+    if mentionable is not None:
+        kwargs["mentionable"] = mentionable
+
+    try:
+        await role.edit(reason=f"Updated by {interaction.user}", **kwargs)
+        await interaction.response.send_message(f"Updated {role.mention}.")
+    except discord.Forbidden:
+        await interaction.response.send_message(
+            "I do not have permission to edit that role.", ephemeral=True
+        )
+
+
+@bot.tree.command(name="role_info", description="Show details about a role")
+async def role_info(interaction: discord.Interaction, role: discord.Role):
+    embed = discord.Embed(title=f"Role: {role.name}", color=role.color)
+    embed.add_field(name="ID", value=str(role.id))
+    embed.add_field(name="Members", value=str(len(role.members)))
+    embed.add_field(name="Colour", value=str(role.color))
+    embed.add_field(name="Hoisted", value=str(role.hoist))
+    embed.add_field(name="Mentionable", value=str(role.mentionable))
+    embed.add_field(name="Position", value=str(role.position))
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@bot.tree.command(name="role_members", description="List members who have a role")
+@app_commands.checks.has_permissions(manage_roles=True)
+async def role_members(interaction: discord.Interaction, role: discord.Role):
+    members = role.members
+    if not members:
+        return await interaction.response.send_message(
+            f"No cached members currently have {role.mention}.", ephemeral=True
+        )
+    lines = [member.mention for member in members[:40]]
+    suffix = f"\\n…and {len(members) - 40} more." if len(members) > 40 else ""
+    embed = discord.Embed(
+        title=f"Members with {role.name}",
+        description="\\n".join(lines) + suffix,
+        color=role.color
+    )
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@bot.tree.command(name="rolepanel_create", description="Create an embed with self-service role buttons")
+@app_commands.checks.has_permissions(manage_roles=True)
+async def rolepanel_create(
+    interaction: discord.Interaction,
+    channel: discord.TextChannel,
+    title: str,
+    description: str
+):
+    if not channel.permissions_for(interaction.guild.me).send_messages:
+        return await interaction.response.send_message(
+            "I cannot send messages in that channel.", ephemeral=True
+        )
+    embed = build_role_panel_embed(title[:256], description[:4000], [])
+    message = await channel.send(embed=embed)
+    db.execute(
+        "INSERT INTO role_panels VALUES (?, ?, ?, ?, ?)",
+        (message.id, interaction.guild.id, channel.id, title[:256], description[:4000])
+    )
+    db.commit()
+    bot.add_view(RolePanelView(message.id, []), message_id=message.id)
+    await interaction.response.send_message(
+        f"Role panel created in {channel.mention}. Message ID: `{message.id}`. "
+        "Use `/rolepanel_add` to add buttons.",
+        ephemeral=True
+    )
+
+
+@bot.tree.command(name="rolepanel_add", description="Add a role button to an embed role panel")
+@app_commands.checks.has_permissions(manage_roles=True)
+async def rolepanel_add(
+    interaction: discord.Interaction,
+    message_id: str,
+    role: discord.Role,
+    label: str,
+    emoji: str = None
+):
+    try:
+        panel_id = int(message_id)
+    except ValueError:
+        return await interaction.response.send_message("Message ID must be a number.", ephemeral=True)
+
+    panel = db.execute(
+        "SELECT guild_id FROM role_panels WHERE message_id=?", (panel_id,)
+    ).fetchone()
+    if not panel or panel[0] != interaction.guild.id:
+        return await interaction.response.send_message(
+            "I could not find that role panel in this server.", ephemeral=True
+        )
+    if not role.is_assignable():
+        return await interaction.response.send_message(
+            "I cannot assign that role. Move my bot role above it.", ephemeral=True
+        )
+    if len(get_role_panel_items(panel_id)) >= 25:
+        return await interaction.response.send_message(
+            "A Discord message can have at most 25 role buttons.", ephemeral=True
+        )
+    db.execute(
+        "INSERT OR REPLACE INTO role_panel_items VALUES (?, ?, ?, ?)",
+        (panel_id, role.id, label[:80], emoji[:100] if emoji else None)
+    )
+    db.commit()
+    if await refresh_role_panel(bot, panel_id):
+        await interaction.response.send_message(
+            f"Added the {label} button for {role.mention}.", ephemeral=True
+        )
+    else:
+        await interaction.response.send_message(
+            "The panel was saved, but I could not edit its message. Check the channel permissions.",
+            ephemeral=True
+        )
+
+
+@bot.tree.command(name="rolepanel_remove", description="Remove a role button from a panel")
+@app_commands.checks.has_permissions(manage_roles=True)
+async def rolepanel_remove(
+    interaction: discord.Interaction,
+    message_id: str,
+    role: discord.Role
+):
+    try:
+        panel_id = int(message_id)
+    except ValueError:
+        return await interaction.response.send_message("Message ID must be a number.", ephemeral=True)
+    panel = db.execute(
+        "SELECT guild_id FROM role_panels WHERE message_id=?", (panel_id,)
+    ).fetchone()
+    if not panel or panel[0] != interaction.guild.id:
+        return await interaction.response.send_message("Role panel not found.", ephemeral=True)
+    db.execute(
+        "DELETE FROM role_panel_items WHERE message_id=? AND role_id=?",
+        (panel_id, role.id)
+    )
+    db.commit()
+    if await refresh_role_panel(bot, panel_id):
+        await interaction.response.send_message("Role button removed.", ephemeral=True)
+    else:
+        await interaction.response.send_message(
+            "I could not update that panel message.", ephemeral=True
+        )
+
+
+@bot.tree.command(name="rolepanel_delete", description="Delete a role panel and its saved settings")
+@app_commands.checks.has_permissions(manage_roles=True)
+async def rolepanel_delete(interaction: discord.Interaction, message_id: str):
+    try:
+        panel_id = int(message_id)
+    except ValueError:
+        return await interaction.response.send_message("Message ID must be a number.", ephemeral=True)
+    panel = db.execute(
+        "SELECT guild_id, channel_id FROM role_panels WHERE message_id=?", (panel_id,)
+    ).fetchone()
+    if not panel or panel[0] != interaction.guild.id:
+        return await interaction.response.send_message("Role panel not found.", ephemeral=True)
+    channel = interaction.guild.get_channel(panel[1])
+    if channel:
+        try:
+            message = await channel.fetch_message(panel_id)
+            await message.delete()
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            pass
+    db.execute("DELETE FROM role_panel_items WHERE message_id=?", (panel_id,))
+    db.execute("DELETE FROM role_panels WHERE message_id=?", (panel_id,))
+    db.commit()
+    await interaction.response.send_message("Role panel deleted.", ephemeral=True)
+
+
 # ---------------- SERVER SETTINGS ----------------
 
 @bot.tree.command(name="setlogs", description="Choose the logs channel")
@@ -452,40 +834,433 @@ async def ping(interaction: discord.Interaction):
     )
 
 
-@bot.tree.command(name="help", description="Show all bot commands")
+@bot.tree.command(name="help", description="Show the complete command directory")
 async def help_command(interaction: discord.Interaction):
     embed = discord.Embed(
-        title="🌌 Teensaturn's Bot",
-        description="Available slash commands"
+        title="🌌 Teensaturn Bot — Command Directory",
+        description="Use the slash commands below. Commands requiring permissions are marked by their category.",
+        color=discord.Color.from_rgb(150, 120, 190)
     )
     embed.add_field(
-        name="Moderation",
-        value="/ban /kick /timeout /untimeout /warn /warnings "
-              "/clearwarnings /clear",
+        name="🛡️ Moderation",
+        value="`/ban` `/kick` `/timeout` `/untimeout` `/warn` `/warnings` `/clearwarnings` `/clear`",
         inline=False
     )
     embed.add_field(
-        name="Roles",
-        value="/addrole /removerole /createrole /deleterole",
+        name="🎭 Roles",
+        value="`/addrole` `/removerole` `/createrole` `/deleterole` `/autorole_set` `/autorole_remove` `/autorole` `/role_update` `/role_info` `/role_members`",
         inline=False
     )
     embed.add_field(
-        name="Server",
-        value="/lock /unlock /slowmode /setlogs /setwelcome /config",
+        name="🎛️ Self-Role Panels",
+        value="`/rolepanel_create` `/rolepanel_add` `/rolepanel_remove` `/rolepanel_delete`",
         inline=False
     )
     embed.add_field(
-        name="Fun & Info",
-        value="/8ball /coinflip /poll /avatar /userinfo "
-              "/serverinfo /ping /help",
+        name="🧩 Embed Builder",
+        value="`/embed_send` `/embed_edit` `/embed_delete` `/embed_announcement` `/embed_welcome` `/embed_rules` `/embed_staff` `/embed_links` `/embed_faq`",
         inline=False
     )
     embed.add_field(
-        name="Economy",
-        value="/balance /daily /work /leaderboard",
+        name="📌 Embed Templates",
+        value="`/embed_event` `/embed_giveaway` `/embed_poll` `/embed_suggestion` `/embed_serverinfo` `/embed_userinfo` `/embed_roleinfo`",
         inline=False
     )
-    await interaction.response.send_message(embed=embed)
+    embed.add_field(
+        name="⚙️ Server",
+        value="`/lock` `/unlock` `/slowmode` `/setlogs` `/setwelcome` `/config`",
+        inline=False
+    )
+    embed.add_field(
+        name="🎉 Fun & Information",
+        value="`/8ball` `/coinflip` `/poll` `/avatar` `/userinfo` `/serverinfo` `/ping`",
+        inline=False
+    )
+    embed.add_field(
+        name="💰 Economy",
+        value="`/balance` `/daily` `/work` `/leaderboard`",
+        inline=False
+    )
+    embed.set_footer(text="Some commands require server permissions. Bot role must be above managed roles.")
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+# ---------------- EMBED COMMANDS ----------------
+
+def parse_embed_colour(value: str | None, fallback=discord.Color.from_rgb(150, 120, 190)):
+    if not value:
+        return fallback
+    value = value.strip().lstrip("#")
+    if len(value) != 6 or not re.fullmatch(r"[0-9a-fA-F]{6}", value):
+        raise ValueError("Colour must be a 6-digit hex value, for example #B7825F.")
+    return discord.Color(int(value, 16))
+
+
+async def post_embed(interaction, embed, channel=None):
+    channel = channel or interaction.channel
+    if not isinstance(channel, (discord.TextChannel, discord.Thread)):
+        return await interaction.response.send_message(
+            "Choose a text channel.", ephemeral=True
+        )
+    try:
+        await channel.send(embed=embed)
+        await interaction.response.send_message(
+            f"Embed posted in {channel.mention}.", ephemeral=True
+        )
+    except discord.Forbidden:
+        await interaction.response.send_message(
+            "I need permission to view the channel, send messages and embed links there.",
+            ephemeral=True
+        )
+
+
+@bot.tree.command(name="embed_send", description="Build and send a custom embed")
+@app_commands.checks.has_permissions(manage_messages=True)
+@app_commands.describe(
+    title="Embed title",
+    description="Main embed text",
+    color="Hex colour, such as #B7825F",
+    footer="Optional footer text",
+    channel="Channel to post in (defaults to this channel)"
+)
+async def embed_send(
+    interaction: discord.Interaction,
+    title: str,
+    description: str,
+    color: str = "#9678BE",
+    footer: str = None,
+    channel: discord.TextChannel = None
+):
+    try:
+        embed = discord.Embed(
+            title=title[:256],
+            description=description[:4000],
+            color=parse_embed_colour(color)
+        )
+    except ValueError as error:
+        return await interaction.response.send_message(str(error), ephemeral=True)
+    if footer:
+        embed.set_footer(text=footer[:2048])
+    await post_embed(interaction, embed, channel)
+
+
+@bot.tree.command(name="embed_announcement", description="Post an announcement embed")
+@app_commands.checks.has_permissions(manage_messages=True)
+async def embed_announcement(
+    interaction: discord.Interaction,
+    title: str,
+    message: str,
+    channel: discord.TextChannel = None
+):
+    embed = discord.Embed(
+        title=f"📢 {title[:240]}",
+        description=message[:4000],
+        color=discord.Color.from_rgb(183, 130, 95),
+        timestamp=datetime.now(timezone.utc)
+    )
+    embed.set_footer(text=f"Announcement by {interaction.user.display_name}")
+    await post_embed(interaction, embed, channel)
+
+
+@bot.tree.command(name="embed_rules", description="Post a server rules embed")
+@app_commands.checks.has_permissions(manage_guild=True)
+async def embed_rules(
+    interaction: discord.Interaction,
+    rules: str,
+    channel: discord.TextChannel = None
+):
+    embed = discord.Embed(
+        title="Server Rules",
+        description=rules[:4000],
+        color=discord.Color.from_rgb(183, 130, 95)
+    )
+    embed.set_footer(text=f"{interaction.guild.name} • Please follow these rules")
+    await post_embed(interaction, embed, channel)
+
+
+@bot.tree.command(name="embed_welcome", description="Post a welcome information embed")
+@app_commands.checks.has_permissions(manage_messages=True)
+async def embed_welcome(
+    interaction: discord.Interaction,
+    title: str,
+    message: str,
+    channel: discord.TextChannel = None
+):
+    embed = discord.Embed(
+        title=title[:256],
+        description=message[:4000],
+        color=discord.Color.from_rgb(150, 120, 190)
+    )
+    if interaction.guild.icon:
+        embed.set_thumbnail(url=interaction.guild.icon.url)
+    embed.set_footer(text=f"Welcome to {interaction.guild.name}")
+    await post_embed(interaction, embed, channel)
+
+
+@bot.tree.command(name="embed_event", description="Create an event information embed")
+@app_commands.checks.has_permissions(manage_events=True)
+async def embed_event(
+    interaction: discord.Interaction,
+    event_name: str,
+    date_and_time: str,
+    details: str,
+    channel: discord.TextChannel = None
+):
+    embed = discord.Embed(
+        title=f"📅 {event_name[:240]}",
+        description=details[:3500],
+        color=discord.Color.blue()
+    )
+    embed.add_field(name="Date & time", value=date_and_time[:1024], inline=False)
+    embed.add_field(name="Hosted by", value=interaction.user.mention, inline=True)
+    await post_embed(interaction, embed, channel)
+
+
+@bot.tree.command(name="embed_giveaway", description="Post a giveaway announcement embed")
+@app_commands.checks.has_permissions(manage_messages=True)
+async def embed_giveaway(
+    interaction: discord.Interaction,
+    prize: str,
+    end_time: str,
+    how_to_enter: str,
+    channel: discord.TextChannel = None
+):
+    embed = discord.Embed(
+        title="🎉 Giveaway",
+        description=f"**Prize**\n{prize[:900]}\n\n**How to enter**\n{how_to_enter[:1800]}",
+        color=discord.Color.gold()
+    )
+    embed.add_field(name="Ends", value=end_time[:1024], inline=False)
+    embed.set_footer(text="This command posts an announcement; it does not draw winners automatically.")
+    await post_embed(interaction, embed, channel)
+
+
+@bot.tree.command(name="embed_poll", description="Post a poll embed with reaction choices")
+async def embed_poll(
+    interaction: discord.Interaction,
+    question: str,
+    option_one: str,
+    option_two: str,
+    channel: discord.TextChannel = None
+):
+    target = channel or interaction.channel
+    embed = discord.Embed(
+        title="📊 " + question[:240],
+        description=f"🇦 **{option_one[:900]}**\n🇧 **{option_two[:900]}**",
+        color=discord.Color.blurple()
+    )
+    try:
+        message = await target.send(embed=embed)
+        await message.add_reaction("🇦")
+        await message.add_reaction("🇧")
+        await interaction.response.send_message(
+            f"Poll posted in {target.mention}.", ephemeral=True
+        )
+    except discord.Forbidden:
+        await interaction.response.send_message(
+            "I need permission to send messages, embed links and add reactions.",
+            ephemeral=True
+        )
+
+
+@bot.tree.command(name="embed_suggestion", description="Post a suggestion card")
+async def embed_suggestion(
+    interaction: discord.Interaction,
+    suggestion: str,
+    channel: discord.TextChannel = None
+):
+    embed = discord.Embed(
+        title="💡 Community Suggestion",
+        description=suggestion[:4000],
+        color=discord.Color.green()
+    )
+    embed.add_field(name="Suggested by", value=interaction.user.mention)
+    target = channel or interaction.channel
+    try:
+        message = await target.send(embed=embed)
+        await message.add_reaction("👍")
+        await message.add_reaction("👎")
+        await interaction.response.send_message(
+            f"Suggestion posted in {target.mention}.", ephemeral=True
+        )
+    except discord.Forbidden:
+        await interaction.response.send_message(
+            "I need permission to send messages, embed links and add reactions.",
+            ephemeral=True
+        )
+
+
+@bot.tree.command(name="embed_links", description="Post a useful links embed")
+@app_commands.checks.has_permissions(manage_messages=True)
+async def embed_links(
+    interaction: discord.Interaction,
+    description: str,
+    website_url: str = None,
+    rules_url: str = None,
+    support_url: str = None,
+    channel: discord.TextChannel = None
+):
+    embed = discord.Embed(
+        title="Useful Links",
+        description=description[:2500],
+        color=discord.Color.from_rgb(150, 120, 190)
+    )
+    for label, url in (
+        ("Website", website_url), ("Rules", rules_url), ("Support", support_url)
+    ):
+        if url:
+            if not re.match(r"^https?://", url, re.IGNORECASE):
+                return await interaction.response.send_message(
+                    f"{label} link must start with http:// or https://.", ephemeral=True
+                )
+            embed.add_field(name=label, value=f"[Open {label}]({url})", inline=True)
+    await post_embed(interaction, embed, channel)
+
+
+@bot.tree.command(name="embed_staff", description="Post a staff team information embed")
+@app_commands.checks.has_permissions(manage_guild=True)
+async def embed_staff(
+    interaction: discord.Interaction,
+    staff_roles: str,
+    how_to_apply: str = "Contact the server staff for application information.",
+    channel: discord.TextChannel = None
+):
+    embed = discord.Embed(
+        title="Staff Team",
+        description=f"**Our team**\n{staff_roles[:2000]}\n\n**How to apply**\n{how_to_apply[:1500]}",
+        color=discord.Color.from_rgb(183, 130, 95)
+    )
+    await post_embed(interaction, embed, channel)
+
+
+@bot.tree.command(name="embed_faq", description="Post a frequently asked questions embed")
+@app_commands.checks.has_permissions(manage_messages=True)
+async def embed_faq(
+    interaction: discord.Interaction,
+    question_one: str,
+    answer_one: str,
+    question_two: str = None,
+    answer_two: str = None,
+    channel: discord.TextChannel = None
+):
+    embed = discord.Embed(
+        title="Frequently Asked Questions",
+        color=discord.Color.from_rgb(150, 120, 190)
+    )
+    embed.add_field(name=question_one[:256], value=answer_one[:1024], inline=False)
+    if question_two and answer_two:
+        embed.add_field(name=question_two[:256], value=answer_two[:1024], inline=False)
+    await post_embed(interaction, embed, channel)
+
+
+@bot.tree.command(name="embed_serverinfo", description="Post server statistics in an embed")
+@app_commands.checks.has_permissions(manage_messages=True)
+async def embed_serverinfo(interaction: discord.Interaction, channel: discord.TextChannel = None):
+    guild = interaction.guild
+    embed = discord.Embed(
+        title=guild.name,
+        description=guild.description or "Server information",
+        color=discord.Color.from_rgb(150, 120, 190)
+    )
+    embed.add_field(name="Members", value=str(guild.member_count), inline=True)
+    embed.add_field(name="Channels", value=str(len(guild.channels)), inline=True)
+    embed.add_field(name="Roles", value=str(len(guild.roles)), inline=True)
+    embed.add_field(name="Created", value=discord.utils.format_dt(guild.created_at, style="D"), inline=True)
+    if guild.icon:
+        embed.set_thumbnail(url=guild.icon.url)
+    await post_embed(interaction, embed, channel)
+
+
+@bot.tree.command(name="embed_userinfo", description="Post a member information embed")
+@app_commands.checks.has_permissions(manage_messages=True)
+async def embed_userinfo(
+    interaction: discord.Interaction,
+    member: discord.Member,
+    channel: discord.TextChannel = None
+):
+    embed = discord.Embed(
+        title=f"Member: {member}",
+        color=discord.Color.from_rgb(150, 120, 190)
+    )
+    embed.add_field(name="Display name", value=member.display_name, inline=True)
+    embed.add_field(name="User ID", value=str(member.id), inline=True)
+    embed.add_field(name="Joined", value=discord.utils.format_dt(member.joined_at, style="D") if member.joined_at else "Unknown", inline=True)
+    embed.add_field(name="Created", value=discord.utils.format_dt(member.created_at, style="D"), inline=True)
+    embed.add_field(name="Top role", value=member.top_role.mention, inline=True)
+    embed.set_thumbnail(url=member.display_avatar.url)
+    await post_embed(interaction, embed, channel)
+
+
+@bot.tree.command(name="embed_roleinfo", description="Post role details in an embed")
+@app_commands.checks.has_permissions(manage_roles=True)
+async def embed_roleinfo(
+    interaction: discord.Interaction,
+    role: discord.Role,
+    channel: discord.TextChannel = None
+):
+    embed = discord.Embed(
+        title=f"Role: {role.name}",
+        color=role.color if role.color.value else discord.Color.from_rgb(150, 120, 190)
+    )
+    embed.add_field(name="Role ID", value=str(role.id), inline=True)
+    embed.add_field(name="Members", value=str(len(role.members)), inline=True)
+    embed.add_field(name="Mentionable", value="Yes" if role.mentionable else "No", inline=True)
+    embed.add_field(name="Hoisted", value="Yes" if role.hoist else "No", inline=True)
+    embed.add_field(name="Position", value=str(role.position), inline=True)
+    await post_embed(interaction, embed, channel)
+
+
+@bot.tree.command(name="embed_edit", description="Edit an existing bot embed message")
+@app_commands.checks.has_permissions(manage_messages=True)
+async def embed_edit(
+    interaction: discord.Interaction,
+    message_id: str,
+    title: str,
+    description: str,
+    color: str = "#9678BE"
+):
+    try:
+        target_id = int(message_id)
+        embed = discord.Embed(
+            title=title[:256],
+            description=description[:4000],
+            color=parse_embed_colour(color)
+        )
+    except (ValueError, TypeError):
+        return await interaction.response.send_message(
+            "Enter a valid message ID and 6-digit hex colour.", ephemeral=True
+        )
+    try:
+        message = await interaction.channel.fetch_message(target_id)
+        if message.author.id != bot.user.id:
+            return await interaction.response.send_message(
+                "I can only edit messages sent by this bot.", ephemeral=True
+            )
+        await message.edit(content=None, embed=embed)
+        await interaction.response.send_message("Embed updated.", ephemeral=True)
+    except discord.NotFound:
+        await interaction.response.send_message("I couldn't find that message in this channel.", ephemeral=True)
+    except discord.Forbidden:
+        await interaction.response.send_message("I don't have permission to edit that message.", ephemeral=True)
+
+
+@bot.tree.command(name="embed_delete", description="Delete one of the bot's embed messages")
+@app_commands.checks.has_permissions(manage_messages=True)
+async def embed_delete(interaction: discord.Interaction, message_id: str):
+    try:
+        message = await interaction.channel.fetch_message(int(message_id))
+        if message.author.id != bot.user.id:
+            return await interaction.response.send_message(
+                "I can only delete messages sent by this bot.", ephemeral=True
+            )
+        await message.delete()
+        await interaction.response.send_message("Embed message deleted.", ephemeral=True)
+    except ValueError:
+        await interaction.response.send_message("Enter a valid message ID.", ephemeral=True)
+    except discord.NotFound:
+        await interaction.response.send_message("I couldn't find that message in this channel.", ephemeral=True)
+    except discord.Forbidden:
+        await interaction.response.send_message("I don't have permission to delete that message.", ephemeral=True)
+
 
 
 # ---------------- ECONOMY ----------------
